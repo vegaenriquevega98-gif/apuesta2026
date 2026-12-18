@@ -70,7 +70,7 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# ---------------- CONEXIÓN A GOOGLE SHEETS ----------------
+# ---------------- CONSTANTES Y ENCABEZADOS ----------------
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive"
@@ -100,14 +100,7 @@ CONFIG_INICIAL = [
     ["Telefono_Negocio", "584120000000"]
 ]
 
-@st.cache_resource
-def conectar_gsheets():
-    creds_dict = dict(st.secrets["gcp_service_account"])
-    creds = Credentials.from_service_account_info(creds_dict, scopes=SCOPES)
-    client = gspread.authorize(creds)
-    sheet_name = st.secrets.get("SHEET_NAME", "luncheria_el_sabor_del_chino")
-    return client.open(sheet_name)
-
+# ---------------- CONEXIÓN E INICIALIZACIÓN EN CACHÉ ----------------
 def asegurar_pestana(sh, nombre, encabezados, filas_iniciales=None):
     try:
         ws = sh.worksheet(nombre)
@@ -124,23 +117,30 @@ def asegurar_pestana(sh, nombre, encabezados, filas_iniciales=None):
         if filas_iniciales:
             ws.append_rows(filas_iniciales)
     else:
-        # Auto-repara la fila 1 si los encabezados están mal o incompletos
         fila1 = [str(c).strip() for c in valores[0]]
         if fila1[:len(encabezados)] != encabezados:
             rango_fin = chr(ord('A') + len(encabezados) - 1)
             ws.update(f"A1:{rango_fin}1", [encabezados])
     return ws
 
-def inicializar_bd(sh):
+@st.cache_resource
+def obtener_hojas():
+    creds_dict = dict(st.secrets["gcp_service_account"])
+    creds = Credentials.from_service_account_info(creds_dict, scopes=SCOPES)
+    client = gspread.authorize(creds)
+    sheet_name = st.secrets.get("SHEET_NAME", "luncheria_el_sabor_del_chino")
+    sh = client.open(sheet_name)
+
     ws_config = asegurar_pestana(sh, "Config", CONFIG_HEADERS, CONFIG_INICIAL)
     ws_menu = asegurar_pestana(sh, "Menu", MENU_HEADERS, MENU_INICIAL)
     ws_ventas = asegurar_pestana(sh, "Ventas", VENTAS_HEADERS)
     ws_gastos = asegurar_pestana(sh, "Gastos", GASTOS_HEADERS)
     return ws_config, ws_menu, ws_ventas, ws_gastos
 
-# ---------------- FUNCIONES AUXILIARES ----------------
-def leer_config(ws_config):
-    valores = ws_config.get_all_values()
+# ---------------- LECTURAS EN CACHÉ (EVITA ERROR 429) ----------------
+@st.cache_data(ttl=60, show_spinner=False)
+def cargar_config(_ws_config):
+    valores = _ws_config.get_all_values()
     cfg = {}
     for row in valores[1:]:
         if len(row) >= 2:
@@ -155,6 +155,20 @@ def leer_config(ws_config):
         "telefono": cfg.get("Telefono_Negocio", "")
     }
 
+@st.cache_data(ttl=60, show_spinner=False)
+def cargar_df(_ws, encabezados, nombre_clave):
+    valores = _ws.get_all_values()
+    if len(valores) <= 1:
+        return pd.DataFrame(columns=encabezados)
+    filas = valores[1:]
+    df = pd.DataFrame(filas)
+    while df.shape[1] < len(encabezados):
+        df[df.shape[1]] = ""
+    df = df.iloc[:, :len(encabezados)]
+    df.columns = encabezados
+    return df
+
+# ---------------- FUNCIONES AUXILIARES ----------------
 def actualizar_config(ws_config, clave, valor):
     registros = ws_config.get_all_values()
     for i, row in enumerate(registros, start=1):
@@ -178,33 +192,20 @@ def ahora():
     now = datetime.now()
     return now.strftime("%Y-%m-%d"), now.strftime("%H:%M:%S")
 
-def leer_df_seguro(ws, encabezados):
-    valores = ws.get_all_values()
-    if len(valores) <= 1:
-        return pd.DataFrame(columns=encabezados)
-    filas = valores[1:]
-    df = pd.DataFrame(filas)
-    while df.shape[1] < len(encabezados):
-        df[df.shape[1]] = ""
-    df = df.iloc[:, :len(encabezados)]
-    df.columns = encabezados
-    return df
-
 # ---------------- INICIO DE LA APP ----------------
 try:
-    sh = conectar_gsheets()
-    ws_config, ws_menu, ws_ventas, ws_gastos = inicializar_bd(sh)
-    cfg = leer_config(ws_config)
+    ws_config, ws_menu, ws_ventas, ws_gastos = obtener_hojas()
+    cfg = cargar_config(ws_config)
 except Exception as e:
     st.error(f"Error conectando a Google Sheets: {e}")
-    st.info("Verifica que la hoja exista en tu Google Drive con el nombre exacto de `SHEET_NAME` y esté compartida como Editor con el correo del service account.")
+    st.info("Si te salió error 429, espera 1 minuto y recarga. Si es error de permisos, verifica que la hoja exista y esté compartida como Editor con el correo del service account.")
     st.stop()
 
 if "carrito" not in st.session_state:
     st.session_state.carrito = []
 
 # ---------------- ENCABEZADO ----------------
-c_head1, c_head2 = st.columns([3, 1])
+c_head1, c_head2, c_head3 = st.columns([3, 1, 1])
 with c_head1:
     st.title(f"🥢 {cfg['nombre']}")
 with c_head2:
@@ -214,6 +215,10 @@ with c_head2:
         <div class="metric-val">Bs. {cfg['tasa']:.2f}</div>
     </div>
     """, unsafe_allow_html=True)
+with c_head3:
+    if st.button("🔄 Actualizar"):
+        st.cache_data.clear()
+        st.rerun()
 
 # ---------------- PESTAÑAS PRINCIPALES ----------------
 tab_caja, tab_cierre, tab_fiados, tab_gastos, tab_config = st.tabs([
@@ -232,7 +237,7 @@ with tab_caja:
 
     with col_prod:
         st.subheader("Menú")
-        df_menu = leer_df_seguro(ws_menu, MENU_HEADERS)
+        df_menu = cargar_df(ws_menu, MENU_HEADERS, "menu").copy()
         df_menu = df_menu[df_menu["Producto"].astype(str).str.strip() != ""]
 
         if not df_menu.empty:
@@ -340,6 +345,7 @@ with tab_caja:
                         )
                         st.session_state.ultimo_recibo = (telefono, msg)
                         st.session_state.carrito = []
+                        st.cache_data.clear()
                         st.success("¡Venta registrada!")
                         st.rerun()
         else:
@@ -359,8 +365,8 @@ with tab_cierre:
     fecha_filtro = st.date_input("Fecha a consultar", value=pd.to_datetime(hoy_str))
     f_sel = fecha_filtro.strftime("%Y-%m-%d")
 
-    df_v = leer_df_seguro(ws_ventas, VENTAS_HEADERS)
-    df_g = leer_df_seguro(ws_gastos, GASTOS_HEADERS)
+    df_v = cargar_df(ws_ventas, VENTAS_HEADERS, "ventas").copy()
+    df_g = cargar_df(ws_gastos, GASTOS_HEADERS, "gastos").copy()
 
     if not df_v.empty:
         df_v["Total_USD"] = pd.to_numeric(df_v["Total_USD"], errors="coerce").fillna(0.0)
@@ -404,7 +410,7 @@ with tab_cierre:
 # ==========================================================
 with tab_fiados:
     st.subheader("Cuentas Pendientes (Fiados)")
-    df_v_all = leer_df_seguro(ws_ventas, VENTAS_HEADERS)
+    df_v_all = cargar_df(ws_ventas, VENTAS_HEADERS, "ventas").copy()
     pendientes = []
     if not df_v_all.empty:
         for idx, row in df_v_all.iterrows():
@@ -439,6 +445,7 @@ with tab_fiados:
                     if st.button("✅ Marcar como PAGADO", key=f"pagar_{p['_fila']}"):
                         ws_ventas.update_cell(p["_fila"], 8, "Pagado (Era Fiado)")
                         ws_ventas.update_cell(p["_fila"], 11, "PAGADO")
+                        st.cache_data.clear()
                         st.success("Cuenta saldada.")
                         st.rerun()
     else:
@@ -465,11 +472,12 @@ with tab_gastos:
                 gid = f"G-{datetime.now().strftime('%Y%m%d%H%M%S')}"
                 monto_bs = monto_usd * cfg["tasa"]
                 ws_gastos.append_row([gid, f_str, h_str, concepto.strip(), round(monto_usd, 2), cfg["tasa"], round(monto_bs, 2), metodo_g])
+                st.cache_data.clear()
                 st.success("Gasto registrado.")
                 st.rerun()
 
     st.write("**Últimos gastos registrados**")
-    df_g_all = leer_df_seguro(ws_gastos, GASTOS_HEADERS)
+    df_g_all = cargar_df(ws_gastos, GASTOS_HEADERS, "gastos")
     if not df_g_all.empty:
         st.dataframe(df_g_all.tail(15).iloc[::-1], use_container_width=True, hide_index=True)
 
@@ -486,6 +494,7 @@ with tab_config:
             actualizar_config(ws_config, "Nombre_Negocio", nuevo_nombre.strip())
             actualizar_config(ws_config, "Tasa_Dia", f"{nueva_tasa:.2f}")
             actualizar_config(ws_config, "Telefono_Negocio", nuevo_tel.strip())
+            st.cache_data.clear()
             st.success("Configuración actualizada.")
             st.rerun()
 
@@ -502,6 +511,7 @@ with tab_config:
         if st.form_submit_button("Agregar al Menú"):
             if p_nom.strip():
                 ws_menu.append_row([p_nom.strip(), p_cat, f"{p_pre:.2f}", "SI"])
+                st.cache_data.clear()
                 st.success(f"'{p_nom}' agregado al menú.")
                 st.rerun()
             else:
@@ -513,5 +523,6 @@ with tab_config:
         ws_menu.clear()
         ws_menu.append_row(MENU_HEADERS)
         ws_menu.append_rows(MENU_INICIAL)
+        st.cache_data.clear()
         st.success("Pestaña 'Menu' borrada y recreada automáticamente con datos limpios.")
         st.rerun()
