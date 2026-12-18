@@ -76,6 +76,30 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive"
 ]
 
+MENU_HEADERS = ["Producto", "Categoria", "Precio_USD", "Activo"]
+CONFIG_HEADERS = ["Clave", "Valor"]
+VENTAS_HEADERS = ["ID", "Fecha", "Hora", "Detalle", "Total_USD", "Tasa", "Total_BS", "Metodo_Pago", "Cliente", "Telefono", "Estado", "Nota"]
+GASTOS_HEADERS = ["ID", "Fecha", "Hora", "Concepto", "Monto_USD", "Tasa", "Monto_BS", "Metodo_Pago"]
+
+MENU_INICIAL = [
+    ["Empanada Carne", "Desayunos", "1.00", "SI"],
+    ["Empanada Pollo", "Desayunos", "1.00", "SI"],
+    ["Empanada Queso", "Desayunos", "1.00", "SI"],
+    ["Pastelito", "Desayunos", "1.20", "SI"],
+    ["Perro Caliente", "Comida Rápida", "1.50", "SI"],
+    ["Hamburguesa", "Comida Rápida", "3.50", "SI"],
+    ["Jugo Natural", "Bebidas", "1.50", "SI"],
+    ["Café con Leche", "Bebidas", "1.00", "SI"],
+    ["Refresco Lata", "Bebidas", "1.50", "SI"],
+    ["Combo 2 Emp + Jugo", "Combos", "3.00", "SI"]
+]
+
+CONFIG_INICIAL = [
+    ["Nombre_Negocio", "Lunchería El Sabor del Chino"],
+    ["Tasa_Dia", "45.00"],
+    ["Telefono_Negocio", "584120000000"]
+]
+
 @st.cache_resource
 def conectar_gsheets():
     creds_dict = dict(st.secrets["gcp_service_account"])
@@ -91,59 +115,38 @@ def asegurar_pestana(sh, nombre, encabezados, filas_iniciales=None):
         ws = sh.add_worksheet(title=nombre, rows=1000, cols=max(12, len(encabezados)))
         ws.append_row(encabezados)
         if filas_iniciales:
-            for fila in filas_iniciales:
-                ws.append_row(fila)
+            ws.append_rows(filas_iniciales)
+        return ws
+
+    valores = ws.get_all_values()
+    if not valores:
+        ws.append_row(encabezados)
+        if filas_iniciales:
+            ws.append_rows(filas_iniciales)
     else:
-        valores = ws.get_all_values()
-        if not valores:
-            ws.append_row(encabezados)
-            if filas_iniciales:
-                for fila in filas_iniciales:
-                    ws.append_row(fila)
+        # Auto-repara la fila 1 si los encabezados están mal o incompletos
+        fila1 = [str(c).strip() for c in valores[0]]
+        if fila1[:len(encabezados)] != encabezados:
+            rango_fin = chr(ord('A') + len(encabezados) - 1)
+            ws.update(f"A1:{rango_fin}1", [encabezados])
     return ws
 
 def inicializar_bd(sh):
-    ws_config = asegurar_pestana(
-        sh, "Config",
-        ["Clave", "Valor"],
-        [
-            ["Nombre_Negocio", "Lunchería El Sabor del Chino"],
-            ["Tasa_Dia", "45.00"],
-            ["Telefono_Negocio", "584120000000"]
-        ]
-    )
-    ws_menu = asegurar_pestana(
-        sh, "Menu",
-        ["Producto", "Categoria", "Precio_USD", "Activo"],
-        [
-            ["Empanada Carne", "Desayunos", "1.00", "SI"],
-            ["Empanada Pollo", "Desayunos", "1.00", "SI"],
-            ["Empanada Queso", "Desayunos", "1.00", "SI"],
-            ["Pastelito", "Desayunos", "1.20", "SI"],
-            ["Perro Caliente", "Comida Rápida", "1.50", "SI"],
-            ["Hamburguesa", "Comida Rápida", "3.50", "SI"],
-            ["Jugo Natural", "Bebidas", "1.50", "SI"],
-            ["Café con Leche", "Bebidas", "1.00", "SI"],
-            ["Refresco Lata", "Bebidas", "1.50", "SI"],
-            ["Combo 2 Emp + Jugo", "Combos", "3.00", "SI"]
-        ]
-    )
-    ws_ventas = asegurar_pestana(
-        sh, "Ventas",
-        ["ID", "Fecha", "Hora", "Detalle", "Total_USD", "Tasa", "Total_BS", "Metodo_Pago", "Cliente", "Telefono", "Estado", "Nota"]
-    )
-    ws_gastos = asegurar_pestana(
-        sh, "Gastos",
-        ["ID", "Fecha", "Hora", "Concepto", "Monto_USD", "Tasa", "Monto_BS", "Metodo_Pago"]
-    )
+    ws_config = asegurar_pestana(sh, "Config", CONFIG_HEADERS, CONFIG_INICIAL)
+    ws_menu = asegurar_pestana(sh, "Menu", MENU_HEADERS, MENU_INICIAL)
+    ws_ventas = asegurar_pestana(sh, "Ventas", VENTAS_HEADERS)
+    ws_gastos = asegurar_pestana(sh, "Gastos", GASTOS_HEADERS)
     return ws_config, ws_menu, ws_ventas, ws_gastos
 
 # ---------------- FUNCIONES AUXILIARES ----------------
 def leer_config(ws_config):
-    datos = ws_config.get_all_records()
-    cfg = {str(d.get("Clave", "")).strip(): str(d.get("Valor", "")).strip() for d in datos if "Clave" in d}
+    valores = ws_config.get_all_values()
+    cfg = {}
+    for row in valores[1:]:
+        if len(row) >= 2:
+            cfg[str(row[0]).strip()] = str(row[1]).strip()
     try:
-        tasa_val = float(cfg.get("Tasa_Dia", 45.0))
+        tasa_val = float(cfg.get("Tasa_Dia", "45.0").replace(",", "."))
     except ValueError:
         tasa_val = 45.0
     return {
@@ -174,6 +177,18 @@ def link_whatsapp(telefono, mensaje):
 def ahora():
     now = datetime.now()
     return now.strftime("%Y-%m-%d"), now.strftime("%H:%M:%S")
+
+def leer_df_seguro(ws, encabezados):
+    valores = ws.get_all_values()
+    if len(valores) <= 1:
+        return pd.DataFrame(columns=encabezados)
+    filas = valores[1:]
+    df = pd.DataFrame(filas)
+    while df.shape[1] < len(encabezados):
+        df[df.shape[1]] = ""
+    df = df.iloc[:, :len(encabezados)]
+    df.columns = encabezados
+    return df
 
 # ---------------- INICIO DE LA APP ----------------
 try:
@@ -217,20 +232,21 @@ with tab_caja:
 
     with col_prod:
         st.subheader("Menú")
-        df_menu = pd.DataFrame(ws_menu.get_all_records())
+        df_menu = leer_df_seguro(ws_menu, MENU_HEADERS)
+        df_menu = df_menu[df_menu["Producto"].astype(str).str.strip() != ""]
+
         if not df_menu.empty:
-            # Limpia espacios en los nombres de las columnas
-            df_menu.columns = [str(c).strip() for c in df_menu.columns]
+            df_menu["Precio_USD"] = (
+                df_menu["Precio_USD"]
+                .astype(str)
+                .str.replace("$", "", regex=False)
+                .str.replace(",", ".", regex=False)
+                .str.strip()
+            )
             df_menu["Precio_USD"] = pd.to_numeric(df_menu["Precio_USD"], errors="coerce").fillna(0.0)
 
-            # Filtro tolerante: acepta SI, si, Sí, o celda vacía como activo
-            if "Activo" in df_menu.columns:
-                estado_limpio = df_menu["Activo"].astype(str).str.strip().str.upper().str.replace("Í", "I")
-                activos = df_menu[estado_limpio.isin(["SI", ""])]
-            else:
-                activos = df_menu
-
-            # Si por alguna razón el filtro dejó 0 filas, mostramos todo
+            estado_limpio = df_menu["Activo"].astype(str).str.strip().str.upper().str.replace("Í", "I")
+            activos = df_menu[estado_limpio.isin(["SI", ""])]
             if activos.empty:
                 activos = df_menu
 
@@ -253,7 +269,7 @@ with tab_caja:
                         })
                         st.rerun()
         else:
-            st.warning("No hay productos cargados en el menú.")
+            st.warning("No hay productos cargados en el menú. Agrega uno en 'Menú y Tasa' o usa el botón de reparar.")
 
     with col_cart:
         st.subheader("Pedido Actual")
@@ -343,11 +359,10 @@ with tab_cierre:
     fecha_filtro = st.date_input("Fecha a consultar", value=pd.to_datetime(hoy_str))
     f_sel = fecha_filtro.strftime("%Y-%m-%d")
 
-    df_v = pd.DataFrame(ws_ventas.get_all_records())
-    df_g = pd.DataFrame(ws_gastos.get_all_records())
+    df_v = leer_df_seguro(ws_ventas, VENTAS_HEADERS)
+    df_g = leer_df_seguro(ws_gastos, GASTOS_HEADERS)
 
     if not df_v.empty:
-        df_v.columns = [str(c).strip() for c in df_v.columns]
         df_v["Total_USD"] = pd.to_numeric(df_v["Total_USD"], errors="coerce").fillna(0.0)
         df_v["Total_BS"] = pd.to_numeric(df_v["Total_BS"], errors="coerce").fillna(0.0)
         v_dia = df_v[df_v["Fecha"].astype(str).str.strip() == f_sel]
@@ -355,7 +370,6 @@ with tab_cierre:
         v_dia = pd.DataFrame()
 
     if not df_g.empty:
-        df_g.columns = [str(c).strip() for c in df_g.columns]
         df_g["Monto_USD"] = pd.to_numeric(df_g["Monto_USD"], errors="coerce").fillna(0.0)
         g_dia = df_g[df_g["Fecha"].astype(str).str.strip() == f_sel]
     else:
@@ -390,12 +404,14 @@ with tab_cierre:
 # ==========================================================
 with tab_fiados:
     st.subheader("Cuentas Pendientes (Fiados)")
-    valores_v = ws_ventas.get_all_records()
+    df_v_all = leer_df_seguro(ws_ventas, VENTAS_HEADERS)
     pendientes = []
-    for idx, row in enumerate(valores_v, start=2):
-        if str(row.get("Estado", "")).strip().upper() == "FIADO":
-            row["_fila"] = idx
-            pendientes.append(row)
+    if not df_v_all.empty:
+        for idx, row in df_v_all.iterrows():
+            if str(row.get("Estado", "")).strip().upper() == "FIADO":
+                item = row.to_dict()
+                item["_fila"] = idx + 2
+                pendientes.append(item)
 
     if pendientes:
         df_p = pd.DataFrame(pendientes)
@@ -404,8 +420,9 @@ with tab_fiados:
         st.warning(f"**Total en la calle por cobrar:** `${total_por_cobrar:.2f}` (aprox. `Bs. {total_por_cobrar * cfg['tasa']:,.2f}`)")
 
         for p in pendientes:
-            bs_actual = float(p["Total_USD"]) * cfg["tasa"]
-            with st.expander(f"👤 {p['Cliente']} — ${float(p['Total_USD']):.2f} (Bs {bs_actual:,.0f}) | {p['Fecha']}"):
+            monto_p = float(pd.to_numeric(p["Total_USD"], errors="coerce") or 0.0)
+            bs_actual = monto_p * cfg["tasa"]
+            with st.expander(f"👤 {p['Cliente']} — ${monto_p:.2f} (Bs {bs_actual:,.0f}) | {p['Fecha']}"):
                 st.write(f"**Pedido:** {p['Detalle']}")
                 st.write(f"**Nota:** {p.get('Nota', '')}")
                 c1, c2 = st.columns(2)
@@ -414,7 +431,7 @@ with tab_fiados:
                         f"Hola *{p['Cliente']}*, te saludamos de *{cfg['nombre']}*.\n"
                         f"Tienes una cuenta pendiente del {p['Fecha']}:\n"
                         f"🧾 {p['Detalle']}\n"
-                        f"💵 Total: ${float(p['Total_USD']):.2f} (Bs. {bs_actual:,.2f} a tasa del día).\n"
+                        f"💵 Total: ${monto_p:.2f} (Bs. {bs_actual:,.2f} a tasa del día).\n"
                         f"¡Gracias!"
                     )
                     st.markdown(f'<a class="wa-btn" href="{link_whatsapp(p.get("Telefono", ""), msg_cobro)}" target="_blank">📲 Cobrar por WhatsApp</a>', unsafe_allow_html=True)
@@ -452,7 +469,7 @@ with tab_gastos:
                 st.rerun()
 
     st.write("**Últimos gastos registrados**")
-    df_g_all = pd.DataFrame(ws_gastos.get_all_records())
+    df_g_all = leer_df_seguro(ws_gastos, GASTOS_HEADERS)
     if not df_g_all.empty:
         st.dataframe(df_g_all.tail(15).iloc[::-1], use_container_width=True, hide_index=True)
 
@@ -489,3 +506,12 @@ with tab_config:
                 st.rerun()
             else:
                 st.error("Escribe el nombre del producto.")
+
+    st.divider()
+    st.subheader("Mantenimiento / Reparación Automática")
+    if st.button("🔄 Borrar lo que esté mal en Menú y recrearlo con encabezados limpios"):
+        ws_menu.clear()
+        ws_menu.append_row(MENU_HEADERS)
+        ws_menu.append_rows(MENU_INICIAL)
+        st.success("Pestaña 'Menu' borrada y recreada automáticamente con datos limpios.")
+        st.rerun()
