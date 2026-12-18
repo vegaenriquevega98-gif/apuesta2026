@@ -82,17 +82,13 @@ def conectar_gsheets():
     creds = Credentials.from_service_account_info(creds_dict, scopes=SCOPES)
     client = gspread.authorize(creds)
     sheet_name = st.secrets.get("SHEET_NAME", "luncheria_el_sabor_del_chino")
-    try:
-        sh = client.open(sheet_name)
-    except gspread.SpreadsheetNotFound:
-        sh = client.create(sheet_name)
-    return sh
+    return client.open(sheet_name)
 
 def asegurar_pestana(sh, nombre, encabezados, filas_iniciales=None):
     try:
         ws = sh.worksheet(nombre)
     except gspread.WorksheetNotFound:
-        ws = sh.add_worksheet(title=nombre, rows=1000, cols=max(10, len(encabezados)))
+        ws = sh.add_worksheet(title=nombre, rows=1000, cols=max(12, len(encabezados)))
         ws.append_row(encabezados)
         if filas_iniciales:
             for fila in filas_iniciales:
@@ -145,17 +141,21 @@ def inicializar_bd(sh):
 # ---------------- FUNCIONES AUXILIARES ----------------
 def leer_config(ws_config):
     datos = ws_config.get_all_records()
-    cfg = {d["Clave"]: str(d["Valor"]) for d in datos if "Clave" in d}
+    cfg = {str(d.get("Clave", "")).strip(): str(d.get("Valor", "")).strip() for d in datos if "Clave" in d}
+    try:
+        tasa_val = float(cfg.get("Tasa_Dia", 45.0))
+    except ValueError:
+        tasa_val = 45.0
     return {
         "nombre": cfg.get("Nombre_Negocio", "Lunchería El Sabor del Chino"),
-        "tasa": float(cfg.get("Tasa_Dia", 45.0)),
+        "tasa": tasa_val,
         "telefono": cfg.get("Telefono_Negocio", "")
     }
 
 def actualizar_config(ws_config, clave, valor):
     registros = ws_config.get_all_values()
     for i, row in enumerate(registros, start=1):
-        if row and row[0] == clave:
+        if row and str(row[0]).strip() == clave:
             ws_config.update_cell(i, 2, str(valor))
             return
     ws_config.append_row([clave, str(valor)])
@@ -182,7 +182,7 @@ try:
     cfg = leer_config(ws_config)
 except Exception as e:
     st.error(f"Error conectando a Google Sheets: {e}")
-    st.info("Verifica que `gcp_service_account` esté bien configurado en `st.secrets` y que la hoja esté compartida con el correo del service account.")
+    st.info("Verifica que la hoja exista en tu Google Drive con el nombre exacto de `SHEET_NAME` y esté compartida como Editor con el correo del service account.")
     st.stop()
 
 if "carrito" not in st.session_state:
@@ -219,13 +219,25 @@ with tab_caja:
         st.subheader("Menú")
         df_menu = pd.DataFrame(ws_menu.get_all_records())
         if not df_menu.empty:
+            # Limpia espacios en los nombres de las columnas
+            df_menu.columns = [str(c).strip() for c in df_menu.columns]
             df_menu["Precio_USD"] = pd.to_numeric(df_menu["Precio_USD"], errors="coerce").fillna(0.0)
-            activos = df_menu[df_menu["Activo"].astype(str).str.upper() == "SI"]
 
-            categorias = ["Todas"] + sorted(activos["Categoria"].dropna().unique().tolist())
+            # Filtro tolerante: acepta SI, si, Sí, o celda vacía como activo
+            if "Activo" in df_menu.columns:
+                estado_limpio = df_menu["Activo"].astype(str).str.strip().str.upper().str.replace("Í", "I")
+                activos = df_menu[estado_limpio.isin(["SI", ""])]
+            else:
+                activos = df_menu
+
+            # Si por alguna razón el filtro dejó 0 filas, mostramos todo
+            if activos.empty:
+                activos = df_menu
+
+            categorias = ["Todas"] + sorted(activos["Categoria"].astype(str).str.strip().unique().tolist())
             cat_sel = st.radio("Categoría", categorias, horizontal=True, label_visibility="collapsed")
             if cat_sel != "Todas":
-                activos = activos[activos["Categoria"] == cat_sel]
+                activos = activos[activos["Categoria"].astype(str).str.strip() == cat_sel]
 
             cols = st.columns(3)
             for idx, (_, row) in enumerate(activos.iterrows()):
@@ -335,21 +347,23 @@ with tab_cierre:
     df_g = pd.DataFrame(ws_gastos.get_all_records())
 
     if not df_v.empty:
+        df_v.columns = [str(c).strip() for c in df_v.columns]
         df_v["Total_USD"] = pd.to_numeric(df_v["Total_USD"], errors="coerce").fillna(0.0)
         df_v["Total_BS"] = pd.to_numeric(df_v["Total_BS"], errors="coerce").fillna(0.0)
-        v_dia = df_v[df_v["Fecha"].astype(str) == f_sel]
+        v_dia = df_v[df_v["Fecha"].astype(str).str.strip() == f_sel]
     else:
         v_dia = pd.DataFrame()
 
     if not df_g.empty:
+        df_g.columns = [str(c).strip() for c in df_g.columns]
         df_g["Monto_USD"] = pd.to_numeric(df_g["Monto_USD"], errors="coerce").fillna(0.0)
-        g_dia = df_g[df_g["Fecha"].astype(str) == f_sel]
+        g_dia = df_g[df_g["Fecha"].astype(str).str.strip() == f_sel]
     else:
         g_dia = pd.DataFrame()
 
     total_ventas_usd = v_dia["Total_USD"].sum() if not v_dia.empty else 0.0
-    total_cobrado_usd = v_dia[v_dia["Estado"] == "PAGADO"]["Total_USD"].sum() if not v_dia.empty else 0.0
-    total_fiado_usd = v_dia[v_dia["Estado"] == "FIADO"]["Total_USD"].sum() if not v_dia.empty else 0.0
+    total_cobrado_usd = v_dia[v_dia["Estado"].astype(str).str.upper().str.strip() == "PAGADO"]["Total_USD"].sum() if not v_dia.empty else 0.0
+    total_fiado_usd = v_dia[v_dia["Estado"].astype(str).str.upper().str.strip() == "FIADO"]["Total_USD"].sum() if not v_dia.empty else 0.0
     total_gastos_usd = g_dia["Monto_USD"].sum() if not g_dia.empty else 0.0
     neto_caja_usd = total_cobrado_usd - total_gastos_usd
 
@@ -379,7 +393,7 @@ with tab_fiados:
     valores_v = ws_ventas.get_all_records()
     pendientes = []
     for idx, row in enumerate(valores_v, start=2):
-        if str(row.get("Estado", "")).upper() == "FIADO":
+        if str(row.get("Estado", "")).strip().upper() == "FIADO":
             row["_fila"] = idx
             pendientes.append(row)
 
