@@ -190,7 +190,7 @@ def consultar_gemini(client: genai.Client, modelo: str, prompt: str, reintentos:
                     time.sleep(1.5 * (intento + 1))
                     continue
                 if es_temporal:
-                    break  # pasa al siguiente modelo de respaldo
+                    break
                 raise ultimo_error
     raise ultimo_error
 
@@ -278,7 +278,8 @@ def calcular_auditoria_casa_historica(df: pd.DataFrame, equipo: str) -> dict | N
     fuente_sel = None
     for nombre, h_col, d_col, a_col in BLOQUES_CUOTAS_1X2:
         if all(c in df.columns for c in [h_col, d_col, a_col]):
-            sub_valido = df[(df[h_col] > 1.0) & (df[d_col] > 1.0) & (df[a_col] > 1.0)]
+            sub_valido = df.dropna(subset=[h_col, d_col, a_col])
+            sub_valido = sub_valido[(sub_valido[h_col] > 1.0) & (sub_valido[d_col] > 1.0) & (sub_valido[a_col] > 1.0)]
             if len(sub_valido) >= 5:
                 fuente_sel = (nombre, h_col, d_col, a_col)
                 break
@@ -286,7 +287,7 @@ def calcular_auditoria_casa_historica(df: pd.DataFrame, equipo: str) -> dict | N
         return None
 
     nombre_fuente, h_col, d_col, a_col = fuente_sel
-    eq_df = df[(df["HomeTeam"] == equipo) | (df["AwayTeam"] == equipo)].copy()
+    eq_df = df[(df["HomeTeam"] == equipo) | (df["AwayTeam"] == equipo)].dropna(subset=[h_col, d_col, a_col]).copy()
     eq_df = eq_df[(eq_df[h_col] > 1.0) & (eq_df[d_col] > 1.0) & (eq_df[a_col] > 1.0)]
     if eq_df.empty:
         return None
@@ -353,14 +354,15 @@ def calcular_auditoria_ou_historica(df: pd.DataFrame, equipo: str) -> dict | Non
     bloque_ou = None
     for nombre, o_col, u_col in BLOQUES_CUOTAS_OU25:
         if o_col in df.columns and u_col in df.columns:
-            sub = df[(df[o_col] > 1.0) & (df[u_col] > 1.0)]
+            sub = df.dropna(subset=[o_col, u_col])
+            sub = sub[(sub[o_col] > 1.0) & (sub[u_col] > 1.0)]
             if len(sub) >= 5:
                 bloque_ou = (nombre, o_col, u_col)
                 break
     if not bloque_ou:
         return None
     nombre, o_col, u_col = bloque_ou
-    eq_df = df[(df["HomeTeam"] == equipo) | (df["AwayTeam"] == equipo)].copy()
+    eq_df = df[(df["HomeTeam"] == equipo) | (df["AwayTeam"] == equipo)].dropna(subset=[o_col, u_col]).copy()
     eq_df = eq_df[(eq_df[o_col] > 1.0) & (eq_df[u_col] > 1.0)]
     if eq_df.empty:
         return None
@@ -546,7 +548,7 @@ def cargar_datos_historicos(
         }
         data = data.rename(columns=renombres)
         if "Temporada" in data.columns:
-            data["Temporada"] = data["Temporada"].astype(str)
+            data["Temporada"] = data["Temporada"].fillna("").astype(str)
             anios_sel = set()
             for nt in nombres_temp:
                 for parte in nt.split("/"):
@@ -576,12 +578,19 @@ def cargar_datos_historicos(
             data[c] = pd.to_numeric(data[c], errors="coerce")
 
     data = data.dropna(subset=["HomeTeam", "AwayTeam", "FTHG", "FTAG"])
+
+    ftr_calculado = np.where(
+        data["FTHG"] > data["FTAG"],
+        "H",
+        np.where(data["FTHG"] < data["FTAG"], "A", "D"),
+    )
     if "FTR" not in data.columns:
-        data["FTR"] = np.where(data["FTHG"] > data["FTAG"], "H", np.where(data["FTHG"] < data["FTAG"], "A", "D"))
+        data["FTR"] = ftr_calculado
     else:
-        data["FTR"] = data["FTR"].fillna(
-            np.where(data["FTHG"] > data["FTAG"], "H", np.where(data["FTHG"] < data["FTAG"], "A", "D"))
-        )
+        ftr_actual = data["FTR"].fillna("").astype(str).str.strip().str.upper()
+        es_valido = ftr_actual.isin(["H", "D", "A"]).to_numpy(dtype=bool, na_value=False)
+        data["FTR"] = np.where(es_valido, ftr_actual.to_numpy(dtype=object), ftr_calculado)
+
     data["Date"] = pd.to_datetime(data["Date"], dayfirst=True, errors="coerce")
     return data.sort_values("Date", ascending=False)
 
@@ -715,8 +724,15 @@ with st.sidebar:
 
     st.divider()
     st.header("2. Configuración del Asistente IA")
-    if "GEMINI_API_KEY" in st.secrets and st.secrets["GEMINI_API_KEY"]:
-        api_key_input = st.secrets["GEMINI_API_KEY"]
+    api_key_secret = ""
+    try:
+        if "GEMINI_API_KEY" in st.secrets and st.secrets["GEMINI_API_KEY"]:
+            api_key_secret = st.secrets["GEMINI_API_KEY"]
+    except Exception:
+        api_key_secret = ""
+
+    if api_key_secret:
+        api_key_input = api_key_secret
         st.success("Gemini API conectada")
     else:
         api_key_input = st.text_input(
@@ -806,7 +822,6 @@ tab_ia, tab_casa, tab_matriz, tab_h2h, tab_tend = st.tabs([
     "Tendencia de Goles",
 ])
 
-# Se procesa tab_casa antes de tab_ia para inyectar las cuotas y el análisis en el dictamen IA
 lineas_contexto_casa = []
 
 with tab_casa:
@@ -915,7 +930,11 @@ with tab_casa:
         "Perfil de riesgo (Fracción de Kelly)",
         [0.25, 0.50, 1.00],
         index=0,
-        format_func=lambda x: {0.25: "Cuarto Kelly (25% - Conservador)", 0.50: "Medio Kelly (50% - Balanceado)", 1.00: "Kelly Completo (100% - Agresivo)"}[x],
+        format_func=lambda x: {
+            0.25: "Cuarto Kelly (25% - Conservador)",
+            0.50: "Medio Kelly (50% - Balanceado)",
+            1.00: "Kelly Completo (100% - Agresivo)",
+        }[x],
         key=f"kelly_{partido_id}",
     )
 
@@ -1017,7 +1036,6 @@ with tab_casa:
                 with st.expander(f"Ver últimos registros de cuotas de {equipo_visita}"):
                     st.dataframe(aud_v["detalle_df"].head(12), use_container_width=True, hide_index=True)
 
-        # Gráfico comparativo de ROI histórico
         datos_roi = []
         if aud_l:
             datos_roi.extend([
